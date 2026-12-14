@@ -1,0 +1,297 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.12
+
+      - name: Generate mod project
+        run: |
+          set -e
+          mkdir -p mod
+          cat > mod/settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'autocrystal'
+          __EOF__
+          cat > mod/gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+          fabric_version=0.119.4+1.21.4
+
+          mod_version=1.1.0
+          maven_group=su.autocrystal
+          archives_base_name=AutoCrystal
+          __EOF__
+          cat > mod/build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+          }
+
+          version = "${project.mod_version}+mc${project.minecraft_version}"
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+              it.options.encoding = 'UTF-8'
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          __EOF__
+          mkdir -p mod/src/main/resources
+          cat > mod/src/main/resources/fabric.mod.json <<'__EOF__'
+          {
+            "schemaVersion": 1,
+            "id": "autocrystal",
+            "version": "${version}",
+            "name": "AutoCrystal",
+            "description": "Auto-places End Crystals on obsidian/bedrock and auto-equips a Totem of Undying when health is low.",
+            "authors": ["you"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["su.autocrystal.AutoCrystal"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.10",
+              "minecraft": "~1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          __EOF__
+          mkdir -p mod/src/main/resources/assets/autocrystal/lang
+          cat > mod/src/main/resources/assets/autocrystal/lang/en_us.json <<'__EOF__'
+          {
+            "key.autocrystal.crystal": "Toggle AutoCrystal",
+            "key.autocrystal.totem": "Toggle AutoTotem",
+            "category.autocrystal": "AutoCrystal",
+            "message.autocrystal.crystal": "AutoCrystal: %s",
+            "message.autocrystal.totem": "AutoTotem: %s",
+            "message.autocrystal.on": "ON",
+            "message.autocrystal.off": "OFF"
+          }
+          __EOF__
+          mkdir -p mod/src/main/resources/assets/autocrystal/lang
+          cat > mod/src/main/resources/assets/autocrystal/lang/ru_ru.json <<'__EOF__'
+          {
+            "key.autocrystal.crystal": "Вкл/выкл AutoCrystal",
+            "key.autocrystal.totem": "Вкл/выкл AutoTotem",
+            "category.autocrystal": "AutoCrystal",
+            "message.autocrystal.crystal": "AutoCrystal: %s",
+            "message.autocrystal.totem": "AutoTotem: %s",
+            "message.autocrystal.on": "ВКЛ",
+            "message.autocrystal.off": "ВЫКЛ"
+          }
+          __EOF__
+          mkdir -p mod/src/main/java/su/autocrystal
+          cat > mod/src/main/java/su/autocrystal/AutoCrystal.java <<'__EOF__'
+          package su.autocrystal;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.item.Items;
+          import net.minecraft.screen.slot.SlotActionType;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Direction;
+          import org.lwjgl.glfw.GLFW;
+
+          public class AutoCrystal implements ClientModInitializer {
+              /** Delay between crystal placements in ticks (20 ticks = 1 second). */
+              private static final int CRYSTAL_DELAY_TICKS = 2;
+              /** Delay between totem swaps in ticks. */
+              private static final int TOTEM_DELAY_TICKS = 3;
+              /**
+               * Health (including absorption) at or below which a totem is moved to the offhand.
+               * 2.0 = 1 heart. Set to 100.0f to always keep a totem in the offhand.
+               */
+              private static final float TOTEM_HEALTH = 2.0f;
+
+              /** Offhand slot id in the player screen handler. */
+              private static final int OFFHAND_SLOT = 45;
+
+              private static KeyBinding crystalKey;
+              private static KeyBinding totemKey;
+              private static boolean crystalOn = false;
+              private static boolean totemOn = false;
+              private static int crystalCooldown = 0;
+              private static int totemCooldown = 0;
+
+              @Override
+              public void onInitializeClient() {
+                  crystalKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.autocrystal.crystal", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "category.autocrystal"));
+                  totemKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.autocrystal.totem", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, "category.autocrystal"));
+                  ClientTickEvents.END_CLIENT_TICK.register(AutoCrystal::onTick);
+              }
+
+              private static void onTick(MinecraftClient mc) {
+                  ClientPlayerEntity player = mc.player;
+                  ClientWorld world = mc.world;
+
+                  while (crystalKey.wasPressed()) {
+                      crystalOn = !crystalOn;
+                      notify(player, "message.autocrystal.crystal", crystalOn);
+                  }
+                  while (totemKey.wasPressed()) {
+                      totemOn = !totemOn;
+                      notify(player, "message.autocrystal.totem", totemOn);
+                  }
+
+                  if (player == null || world == null || mc.interactionManager == null || mc.currentScreen != null) {
+                      return;
+                  }
+
+                  if (totemCooldown > 0) totemCooldown--;
+                  if (crystalCooldown > 0) crystalCooldown--;
+
+                  if (totemOn) {
+                      autoTotem(mc, player);
+                  }
+                  if (crystalOn) {
+                      autoCrystal(mc, player, world);
+                  }
+              }
+
+              private static void notify(ClientPlayerEntity player, String key, boolean on) {
+                  if (player == null) return;
+                  Text state = Text.translatable(on ? "message.autocrystal.on" : "message.autocrystal.off");
+                  player.sendMessage(Text.translatable(key, state), true);
+              }
+
+              // ---------------------------------------------------------------- AutoTotem
+
+              private static void autoTotem(MinecraftClient mc, ClientPlayerEntity player) {
+                  if (totemCooldown > 0) return;
+                  if (player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+
+                  float health = player.getHealth() + player.getAbsorptionAmount();
+                  if (health > TOTEM_HEALTH) return;
+
+                  // Player screen handler: 9..35 main inventory, 36..44 hotbar.
+                  int slot = -1;
+                  for (int i = 9; i <= 44; i++) {
+                      if (player.playerScreenHandler.getSlot(i).getStack().isOf(Items.TOTEM_OF_UNDYING)) {
+                          slot = i;
+                          break;
+                      }
+                  }
+                  if (slot == -1) return;
+
+                  // SWAP with button 40 = swap the clicked slot with the offhand.
+                  mc.interactionManager.clickSlot(
+                          player.playerScreenHandler.syncId, slot, 40, SlotActionType.SWAP, player);
+                  totemCooldown = TOTEM_DELAY_TICKS;
+              }
+
+              // -------------------------------------------------------------- AutoCrystal
+
+              private static void autoCrystal(MinecraftClient mc, ClientPlayerEntity player, ClientWorld world) {
+                  if (crystalCooldown > 0) return;
+
+                  Hand hand = crystalHand(player);
+                  if (hand == null) return;
+
+                  if (!(mc.crosshairTarget instanceof BlockHitResult hit)
+                          || hit.getType() != HitResult.Type.BLOCK
+                          || hit.getSide() != Direction.UP) {
+                      return;
+                  }
+
+                  BlockPos base = hit.getBlockPos();
+                  if (!world.getBlockState(base).isOf(Blocks.OBSIDIAN)
+                          && !world.getBlockState(base).isOf(Blocks.BEDROCK)) {
+                      return;
+                  }
+
+                  BlockPos above = base.up();
+                  if (!world.isAir(above) || !world.isAir(above.up())) return;
+
+                  Box space = new Box(above.getX(), above.getY(), above.getZ(),
+                          above.getX() + 1, above.getY() + 2, above.getZ() + 1);
+                  if (!world.getOtherEntities(null, space).isEmpty()) return;
+
+                  ActionResult result = mc.interactionManager.interactBlock(player, hand, hit);
+                  if (result.isAccepted()) {
+                      player.swingHand(hand);
+                  }
+                  crystalCooldown = CRYSTAL_DELAY_TICKS;
+              }
+
+              private static Hand crystalHand(ClientPlayerEntity player) {
+                  if (player.getMainHandStack().isOf(Items.END_CRYSTAL)) return Hand.MAIN_HAND;
+                  if (player.getOffHandStack().isOf(Items.END_CRYSTAL)) return Hand.OFF_HAND;
+                  return null;
+              }
+          }
+          __EOF__
+          find mod -type f
+
+      - name: Build
+        working-directory: mod
+        run: gradle build --no-daemon
+
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoCrystal-1.21.4
+          path: mod/build/libs/*.jar
+          
